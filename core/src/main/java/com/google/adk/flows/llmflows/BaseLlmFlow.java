@@ -53,6 +53,7 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
@@ -87,6 +88,7 @@ import org.slf4j.LoggerFactory;
 /** A basic flow that calls the LLM in a loop until a final response is generated. */
 public abstract class BaseLlmFlow implements BaseFlow {
   private static final Logger logger = LoggerFactory.getLogger(BaseLlmFlow.class);
+  private static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
 
   /**
    * Maximum wait for the last function response to finish sending before closing a live connection.
@@ -264,6 +266,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
               span,
               () ->
                   handleBeforeModelCallback(context, llmRequestBuilder, eventForCallbackUsage)
+                      .doOnError(error -> recordModelCallFailure(span, error))
                       .toFlowable()
                       .concatMap(llmResp ->
                           postprocess(
@@ -298,6 +301,13 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                     llm.generateContent(
                                         finalLlmRequest,
                                         context.runConfig().streamingMode() == StreamingMode.SSE))
+                                .compose(
+                                    Tracing.traceGenerateContent(
+                                        callLlmContext,
+                                        llm,
+                                        finalLlmRequest,
+                                        context,
+                                        eventForCallbackUsage.id()))
                                 .onErrorResumeNext(exception ->
                                     handleOnModelErrorCallback(
                                             context,
@@ -306,14 +316,12 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                             exception)
                                         .switchIfEmpty(Single.error(exception))
                                         .toFlowable())
-                                .doOnError(error -> {
-                                  span.setStatus(StatusCode.ERROR, error.getMessage());
-                                  span.recordException(error);
-                                })
+                                .doOnError(error -> recordModelCallFailure(span, error))
                                 .concatMap(llmResp ->
                                     // Plugins pair a call's model callbacks by event id.
                                     handleAfterModelCallback(
                                             context, llmResp, eventForCallbackUsage)
+                                        .doOnError(error -> recordModelCallFailure(span, error))
                                         .flatMapPublisher(response -> {
                                           Event replyEvent =
                                               eventForCallbackUsage.toBuilder()
@@ -357,6 +365,16 @@ public abstract class BaseLlmFlow implements BaseFlow {
                           })))
           .compose(Tracing.withContext(spanContext));
     });
+  }
+
+  /**
+   * Records a failure of the model call or its model callbacks on its {@code call_llm} span; a
+   * failure of a tool the model asked for is the tool span's, as in Python ADK.
+   */
+  private static void recordModelCallFailure(Span span, Throwable error) {
+    span.setStatus(StatusCode.ERROR, Tracing.failureDescription(error));
+    span.recordException(error);
+    span.setAttribute(ERROR_TYPE, Tracing.errorType(error));
   }
 
   /**
@@ -800,7 +818,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                     Span.current(), invocationContext, eventIdForSendData, llmRequest.contents()))
             .doOnError(error -> {
               Span span = Span.current();
-              span.setStatus(StatusCode.ERROR, error.getMessage());
+              span.setStatus(StatusCode.ERROR, Tracing.failureDescription(error));
               span.recordException(error);
               Tracing.traceSendData(
                   Span.current(), invocationContext, eventIdForSendData, llmRequest.contents());

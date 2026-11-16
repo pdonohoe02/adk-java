@@ -66,6 +66,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -116,6 +117,10 @@ public final class NodeRunner {
   private final @Nullable NodeExecutionState topLevelPeer;
   private final @Nullable ActivationScope enclosingScope;
   private final @Nullable String basePath;
+  // Python ADK opens the root workflow's span once per invocation, not once per attempt.
+  private final boolean tracesWholeRun;
+  private final List<String> runSpanEventIds = new CopyOnWriteArrayList<>();
+  private final boolean nestedInWorkflow;
 
   private NodeRunner(Builder builder) {
     checkState(builder.node != null, "A node runner needs a node.");
@@ -146,6 +151,8 @@ public final class NodeRunner {
     this.topLevelPeer = builder.topLevelPeer;
     this.enclosingScope = builder.enclosingScope;
     this.basePath = builder.basePath;
+    this.tracesWholeRun = parent == null && node instanceof Workflow;
+    this.nestedInWorkflow = enclosedByWorkflow(parent);
   }
 
   /**
@@ -157,6 +164,18 @@ public final class NodeRunner {
   @Experimental
   public static boolean isWaitSignal(Throwable error) {
     return error instanceof NodeInterruptedException;
+  }
+
+  /** Returns whether a workflow encloses the node whose parent's context is {@code parent}. */
+  private static boolean enclosedByWorkflow(@Nullable Context parent) {
+    for (Context ancestor = parent;
+        ancestor != null;
+        ancestor = ancestor.requireNodeState().parent().orElse(null)) {
+      if (ancestor.requireNodeState().node() instanceof Workflow) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Returns a builder for a runner of one node. */
@@ -836,12 +855,30 @@ public final class NodeRunner {
             .flushPending()
             .toSingleDefault(context);
       }
-      return runAttempts(
-          nodeInput,
-          interception.resumeInputs(),
-          interception.interrupts(),
-          interception.directInterrupts(),
-          scope);
+      if (!tracesWholeRun) {
+        return runAttempts(
+            nodeInput,
+            interception.resumeInputs(),
+            interception.interrupts(),
+            interception.directInterrupts(),
+            scope);
+      }
+      return NodeTracing.trace(
+          node,
+          invocationContext,
+          /* nested= */ false,
+          runSpanEventIds,
+          context -> context.requireNodeState().failure(),
+          // Python raises the root's failure through its span rather than handing it back.
+          Tracing::failureDescription,
+          // Deferred, so each attempt restores the workflow's span as its trace context.
+          Single.defer(() ->
+              runAttempts(
+                  nodeInput,
+                  interception.resumeInputs(),
+                  interception.interrupts(),
+                  interception.directInterrupts(),
+                  scope)));
     });
   }
 
@@ -856,8 +893,11 @@ public final class NodeRunner {
     AtomicReference<@Nullable NodeExecutionState> previousAttempt = new AtomicReference<>();
     // Kept across attempts: a retry doesn't run a call again that an earlier attempt answered.
     Set<String> answeredCallIds = ConcurrentHashMap.newKeySet();
-    // A retry starts on another thread, so each attempt restores the caller's trace context.
-    io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
+    // Each attempt restores the parent's trace context, or the caller's at the root.
+    NodeTracing.TraceContext traceContext =
+        parent != null
+            ? parent.requireNodeState().traceContext()
+            : NodeTracing.TraceContext.current();
     // concatMap loops instead of recursing, so many instant retries keep the stack flat.
     return Flowable.range(1, maxAttempts)
         .concatMapSingle(attempt ->
@@ -878,7 +918,7 @@ public final class NodeRunner {
                           }
                           return run.toSingleDefault(activation);
                         })
-                        .compose(Tracing.withContext(traceContext))))
+                        .compose(traceContext.restore())))
         .takeUntil(activation -> !activation.retries(policy))
         .lastOrError()
         .map(activation ->
@@ -980,6 +1020,8 @@ public final class NodeRunner {
   private final class Activation {
     private final Context context;
     private final NodeExecutionState nodeState;
+    private final List<String> spanEventIds =
+        tracesWholeRun ? runSpanEventIds : new CopyOnWriteArrayList<>();
     // Set when the node takes on a child's failure, which only the child's own policy retries.
     private boolean childFailed;
     // The node's own open calls, and those that its own events answered, such as a confirmed tool.
@@ -1001,23 +1043,29 @@ public final class NodeRunner {
               .lift(new ReportingCancel())
               // Avoid concatMapCompletable: its prefetch would let the node run ahead of the sink.
               .flatMapCompletable(this::dispatch, /* delayErrors= */ true, /* maxConcurrency= */ 1);
-      // A close that waits resumes on another thread, so it restores the caller's trace context.
-      io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
+      // A close that waits resumes on another thread, so it restores the attempt's trace context.
       Completable closeScope =
-          Completable.defer(nodeState.scope()::close).compose(Tracing.withContext(traceContext));
+          Completable.defer(() ->
+              Completable.defer(nodeState.scope()::close)
+                  .compose(nodeState.traceContext().restore()));
       // Every end of the attempt waits for the work it started before it finishes or fails. As in
       // Kotlin, the timeout also bounds the wait for work the body left running.
-      return withTimeout(body.andThen(closeScope))
-          .andThen(Completable.defer(this::flushPending))
-          // As in Kotlin, the rejection of an emit that the body caught fails the node instead of
-          // its timeout. Read once the attempt's work has stopped, so the body can no longer emit.
-          .onErrorResumeNext(error ->
-              closeScope.andThen(
-                  Completable.defer(() ->
-                      onError(
-                          error instanceof NodeTimeoutException
-                              ? nodeState.bodyRejectionOr(error)
-                              : error))))
+      return traced(
+              withTimeout(body.andThen(closeScope))
+                  .andThen(Completable.defer(this::flushPending))
+                  // A rejected emit the body caught fails the node instead of its timeout.
+                  .onErrorResumeNext(error ->
+                      closeScope.andThen(
+                          Completable.error(() ->
+                              error instanceof NodeTimeoutException
+                                  ? nodeState.bodyRejectionOr(error)
+                                  : error)))
+                  // A body's input request is sent in the span, so the span lists it.
+                  .onErrorResumeNext(error ->
+                      error instanceof NodeInterruptedException pause && pause.request() != null
+                          ? ask(pause.request())
+                          : Completable.error(error)))
+          .onErrorResumeNext(this::onError)
           // A run cut short stays unfinished, so a later call in this turn reruns it.
           .doOnSubscribe(unused -> nodeState.markStarted())
           .doOnComplete(nodeState::markFinished)
@@ -1025,6 +1073,30 @@ public final class NodeRunner {
           .doFinally(() -> {
             var unused = nodeState.scope().close();
           });
+    }
+
+    /**
+     * Runs {@code attempt} in the node's span, unless the root workflow's span covers the run, and
+     * records the context the attempt runs in for the node's children.
+     */
+    private Completable traced(Completable attempt) {
+      Completable inSpan =
+          Completable.defer(() -> {
+            nodeState.traceContext(NodeTracing.TraceContext.current());
+            return attempt;
+          });
+      if (tracesWholeRun) {
+        return inSpan;
+      }
+      return NodeTracing.trace(
+              node,
+              invocationContext,
+              nestedInWorkflow,
+              spanEventIds,
+              NodeExecutionState::failure,
+              NodeTracing::messageDescription,
+              inSpan.toSingleDefault(nodeState))
+          .ignoreElement();
     }
 
     /** Returns whether {@code policy} retries this attempt. */
@@ -1046,14 +1118,17 @@ public final class NodeRunner {
       Duration limit = timeout.get();
       // Like any failure, the timeout fails the node once the attempt's work has stopped.
       Completable timedOut = Completable.error(() -> new NodeTimeoutException(node.name(), limit));
-      io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
-      // Off the caller's thread, so a body that blocks does not block the caller.
-      return completeOn(invocationContext.scheduler())
-          .andThen(run.compose(Tracing.withContext(traceContext)))
-          // convert saturates, so a timeout too long to count in nanoseconds waits about 292 years.
-          .timeout(NANOSECONDS.convert(limit), NANOSECONDS, timedOut)
-          // The failure arrives on another thread, so it needs the caller's trace context too.
-          .compose(Tracing.withContext(traceContext));
+      // Read on subscribe, so the attempt keeps the node's span as its trace context.
+      return Completable.defer(() -> {
+        NodeTracing.TraceContext traceContext = NodeTracing.TraceContext.current();
+        // Off the caller's thread, so a body that blocks does not block the caller.
+        return completeOn(invocationContext.scheduler())
+            .andThen(run.compose(traceContext.restore()))
+            // convert saturates, so a timeout too long for nanoseconds waits about 292 years.
+            .timeout(NANOSECONDS.convert(limit), NANOSECONDS, timedOut)
+            // The failure arrives on another thread, so it needs the trace context too.
+            .compose(traceContext.restore());
+      });
     }
 
     private Completable onError(Throwable error) {
@@ -1077,6 +1152,10 @@ public final class NodeRunner {
 
     private Completable dispatch(Event event) {
       Event checked = nodeState.withCheckedStateDelta(event);
+      // An event a node builds itself may have no ID.
+      if (!isNullOrEmpty(checked.id())) {
+        spanEventIds.add(checked.id());
+      }
       boolean outputKept = track(checked);
       if (outputKept) {
         return send(checked);
