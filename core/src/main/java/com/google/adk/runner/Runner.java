@@ -42,9 +42,11 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.flows.llmflows.FileUris;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.flows.llmflows.PersistBarrier;
 import com.google.adk.memory.BaseMemoryService;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.models.Model;
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.plugins.Plugin;
@@ -123,6 +125,7 @@ public class Runner {
   @Nullable private final EventsCompactionConfig eventsCompactionConfig;
   @Nullable private final ContextCacheConfig contextCacheConfig;
   private final @Nullable ResumabilityConfig resumabilityConfig;
+  private final FileUriPolicy fileUriPolicy;
   @Nullable private final Scheduler scheduler;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
@@ -143,6 +146,7 @@ public class Runner {
     @Nullable private Scheduler scheduler = null;
     private InstantSource instantSource = InstantSource.system();
     private UuidProvider uuidProvider = UuidProvider.SYSTEM;
+    private @Nullable FileUriPolicy fileUriPolicy;
 
     @CanIgnoreReturnValue
     public Builder app(App app) {
@@ -254,6 +258,19 @@ public class Runner {
       return this;
     }
 
+    /**
+     * Sets the policy deciding which file URIs reach the model, in place of {@link
+     * App#fileUriPolicy()}; see {@link App.Builder#fileUriPolicy}. {@code null} (the default) keeps
+     * the app's policy, or {@link FileUriPolicy#defaultPolicy()}. Either way the session's own
+     * artifacts stay admitted. Live connections are not checked yet.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(@Nullable FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = fileUriPolicy;
+      return this;
+    }
+
     // OVERWRITE is the documented default of new InMemorySessionService() until callers migrate.
     @SuppressWarnings("deprecation")
     public Runner build() {
@@ -264,6 +281,7 @@ public class Runner {
       EventsCompactionConfig buildEventsCompactionConfig;
       ContextCacheConfig buildContextCacheConfig;
       ResumabilityConfig buildResumabilityConfig;
+      FileUriPolicy buildFileUriPolicy;
 
       if (this.app != null) {
         if (this.agent != null) {
@@ -279,6 +297,8 @@ public class Runner {
         buildEventsCompactionConfig = this.app.eventsCompactionConfig();
         buildContextCacheConfig = this.app.contextCacheConfig();
         buildResumabilityConfig = this.app.resumabilityConfig();
+        buildFileUriPolicy =
+            this.fileUriPolicy != null ? this.fileUriPolicy : this.app.fileUriPolicy();
       } else {
         buildAgent = this.agent;
         buildNode = null;
@@ -287,6 +307,7 @@ public class Runner {
         buildEventsCompactionConfig = null;
         buildContextCacheConfig = null;
         buildResumabilityConfig = null;
+        buildFileUriPolicy = this.fileUriPolicy;
       }
 
       if (buildAgent == null) {
@@ -320,6 +341,7 @@ public class Runner {
           buildEventsCompactionConfig,
           buildContextCacheConfig,
           buildResumabilityConfig,
+          buildFileUriPolicy,
           scheduler,
           instantSource,
           uuidProvider);
@@ -415,6 +437,7 @@ public class Runner {
         eventsCompactionConfig,
         contextCacheConfig,
         resumabilityConfig,
+        /* fileUriPolicy= */ null,
         /* scheduler= */ null,
         InstantSource.system(),
         UuidProvider.SYSTEM);
@@ -431,6 +454,7 @@ public class Runner {
       @Nullable EventsCompactionConfig eventsCompactionConfig,
       @Nullable ContextCacheConfig contextCacheConfig,
       @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy,
       @Nullable Scheduler scheduler,
       InstantSource instantSource,
       UuidProvider uuidProvider) {
@@ -458,6 +482,9 @@ public class Runner {
             routingRoot(), eventsCompactionConfig, instantSource, uuidProvider);
     this.contextCacheConfig = contextCacheConfig;
     this.resumabilityConfig = resumabilityConfig;
+    this.fileUriPolicy =
+        withOwnArtifacts(
+            fileUriPolicy != null ? fileUriPolicy : FileUriPolicy.defaultPolicy(), artifactService);
     this.scheduler = scheduler;
     this.instantSource = instantSource;
     this.uuidProvider = uuidProvider;
@@ -558,7 +585,8 @@ public class Runner {
    * <p>{@code newMessage} is never modified; when inline blobs are saved as artifacts, the returned
    * event carries a copy in which the blob data is replaced by placeholders.
    *
-   * @throws IllegalArgumentException if message has no parts.
+   * @throws IllegalArgumentException if message has no parts, or none once disallowed file URIs are
+   *     dropped.
    */
   private Single<Event> createUserMessageEvent(
       Session session,
@@ -570,15 +598,20 @@ public class Runner {
     checkArgument(newMessage.parts().isPresent(), "No parts in the new_message.");
     // As in Python, the call that the first answer matches gives the branch and scope.
     Event answeredCall = callAnsweredFirst(session, newMessage).orElse(null);
-
-    Content messageToAppend = newMessage;
+    // Checked before it is stored, as A2A input is, so a refused URI never enters the session and
+    // what is already there stays as it was.
+    Content messageToAppend =
+        FileUris.filterCallerContent(invocationContext, newMessage)
+            .orElseThrow(() ->
+                new IllegalArgumentException(
+                    "The new message has no parts left once disallowed file URIs are dropped."));
     Completable saveArtifactsFlow = Completable.complete();
     if (this.artifactService != null && saveInputBlobsAsArtifacts) {
       // The runner directly saves the artifacts (if applicable) in the user message and replaces
       // the artifact data with a file name placeholder. The rewrite happens on a copy of the parts
       // list: the caller's list may be immutable, and the caller does not expect the message it
       // passed to runAsync to be modified.
-      List<Part> parts = new ArrayList<>(newMessage.parts().get());
+      List<Part> parts = new ArrayList<>(messageToAppend.parts().get());
       for (int i = 0; i < parts.size(); i++) {
         Part part = parts.get(i);
         if (part.inlineData().isEmpty()) {
@@ -595,7 +628,7 @@ public class Runner {
             i,
             Part.fromText("Uploaded file: " + fileName + ". It has been saved to the artifacts"));
       }
-      messageToAppend = newMessage.toBuilder().parts(ImmutableList.copyOf(parts)).build();
+      messageToAppend = messageToAppend.toBuilder().parts(ImmutableList.copyOf(parts)).build();
     }
     Event.Builder eventBuilder =
         Event.builder()
@@ -1728,6 +1761,7 @@ public class Runner {
         .session(session)
         .eventsCompactionConfig(this.eventsCompactionConfig)
         .contextCacheConfig(this.contextCacheConfig)
+        .fileUriPolicy(this.fileUriPolicy)
         .resumabilityConfig(this.resumabilityConfig)
         .scheduler(this.scheduler)
         .instantSource(this.instantSource)
@@ -2129,6 +2163,26 @@ public class Runner {
         summarizer,
         config.tokenThreshold(),
         config.eventRetentionSize());
+  }
+
+  /**
+   * Returns {@code policy} also admitting each session's own artifacts when {@code artifactService}
+   * stores them in a GCS bucket, where the model reads them back.
+   */
+  private static FileUriPolicy withOwnArtifacts(
+      FileUriPolicy policy, @Nullable BaseArtifactService artifactService) {
+    Optional<String> bucket =
+        artifactService == null ? Optional.empty() : artifactService.gcsBucketName();
+    if (bucket.isEmpty()) {
+      return policy;
+    }
+    try {
+      return policy.withOwnArtifacts(bucket.get());
+    } catch (IllegalArgumentException e) {
+      // Not a bucket name the policy can match, so no artifact is admitted through it.
+      logger.warn("The artifact service's GCS bucket name is not valid; admitting no artifacts.");
+      return policy;
+    }
   }
 
   // TODO: run statelessly
