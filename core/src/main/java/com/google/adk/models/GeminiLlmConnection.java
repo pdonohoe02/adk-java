@@ -23,7 +23,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
-import com.google.genai.types.FileData;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GroundingChunk;
@@ -385,7 +384,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   public Completable sendHistory(List<Content> history) {
     ImmutableList<Content> contents =
         history.stream()
-            .map(GeminiLlmConnection::filterReplayableParts)
+            .map(LiveHistory::replayableParts)
             .flatMap(Optional::stream)
             .collect(toImmutableList());
     if (contents.isEmpty()) {
@@ -398,36 +397,6 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
             .turns(contents)
             .turnComplete(turnComplete)
             .build());
-  }
-
-  /** Returns {@code content} with only its replayable parts, or empty if none remain. */
-  private static Optional<Content> filterReplayableParts(Content content) {
-    ImmutableList<Part> parts =
-        content.parts().orElse(ImmutableList.of()).stream()
-            .filter(part -> !isAudio(part) && !isAdkLiveArtifact(part))
-            .collect(toImmutableList());
-    return parts.isEmpty()
-        ? Optional.empty()
-        : Optional.of(content.toBuilder().parts(parts).build());
-  }
-
-  private static boolean isAudio(Part part) {
-    return part.inlineData().flatMap(Blob::mimeType).map(m -> m.startsWith("audio/")).orElse(false)
-        || part.fileData()
-            .flatMap(FileData::mimeType)
-            .map(m -> m.startsWith("audio/"))
-            .orElse(false);
-  }
-
-  /**
-   * Matches the {@code _adk_live} references that ADK Python and ADK Kotlin live runs save to a
-   * session.
-   */
-  private static boolean isAdkLiveArtifact(Part part) {
-    return part.fileData()
-        .flatMap(FileData::fileUri)
-        .map(uri -> uri.startsWith("artifact://") && uri.contains("/_adk_live/"))
-        .orElse(false);
   }
 
   @Override
