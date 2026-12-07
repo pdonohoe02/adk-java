@@ -19,6 +19,7 @@ package com.google.adk.runner;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.emptyToNull;
+import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.stream.Collectors.toCollection;
 
@@ -817,8 +818,8 @@ public class Runner {
 
   /**
    * Runs a user turn for {@code newMessage} in a new invocation; a node root joins the one a
-   * plugin's answers resolve to. When {@code pausedTask}, the latest event of a waiting task, is
-   * set, the message instead joins that task's invocation and scope as its next user turn.
+   * plugin's answers resolve to. When {@code pausedTask}, the latest event of a waiting scoped run,
+   * is set, the message instead joins that run's invocation and scope as its next user turn.
    */
   private Flowable<Event> runUserTurn(
       Session session,
@@ -1108,12 +1109,12 @@ public class Runner {
             /* requireFirstId= */ !runsOnNodePath() || providedInvocationId != null);
       }
       String resolvedInvocationId = resolveInvocationId(session, newMessage, providedInvocationId);
-      // A plain reply continues the task that waits on the user, as in ADK Kotlin.
-      Event pausedTask =
+      // A plain reply joins the scoped run that waits on the user, as in Python ADK.
+      Event waitingRun =
           newMessage != null
                   && runsOnNodePath()
                   && functionResponseIds(newMessage).stream().allMatch(String::isEmpty)
-              ? pausedTaskEvent(session.immutableEvents()).orElse(null)
+              ? waitingScopedRunEvent(session.immutableEvents()).orElse(null)
               : null;
       if (resolvedInvocationId == null) {
         if (newMessage == null) {
@@ -1121,11 +1122,11 @@ public class Runner {
               new IllegalArgumentException(
                   "No new message provided and no resumable invocation to resume."));
         }
-        return runUserTurn(session, newMessage, runConfig, stateDelta, pausedTask);
+        return runUserTurn(session, newMessage, runConfig, stateDelta, waitingRun);
       }
-      if (pausedTask != null && pausedTask.invocationId().equals(resolvedInvocationId)) {
+      if (waitingRun != null && waitingRun.invocationId().equals(resolvedInvocationId)) {
         // A reply that names the task's invocation joins the task too.
-        return runUserTurn(session, newMessage, runConfig, stateDelta, pausedTask);
+        return runUserTurn(session, newMessage, runConfig, stateDelta, waitingRun);
       }
       if (session.immutableEvents().isEmpty()) {
         // Only a wholly empty session is rejected; Python does not reject an unmatched id.
@@ -1396,64 +1397,89 @@ public class Runner {
   }
 
   /**
-   * Returns the latest event of a task that waits on the user and did not end since. A task ends
-   * with its own successful {@code finish_task}, an answer to its delegating call, or, as in Python
-   * ADK, an execution error that no later content of its run follows. An end closes only the events
-   * before it and the rest of its invocation, since a task node's scope repeats in each invocation.
+   * Returns the latest event of a scoped run that waits on the user and did not end since, as in
+   * Python ADK. A run is a scope in one invocation, so a later invocation opens a new one. It ends
+   * with its successful {@code finish_task}, an answer to its delegating call, a result that no
+   * later content of the run follows, or, unlike Python and also for a task, a later result of a
+   * node above it. Unlike Python, a run outside a task's scope waits only while its latest event
+   * does ({@link #waitsOnUser}).
    */
-  private static Optional<Event> pausedTaskEvent(List<Event> events) {
-    Set<String> callIds = new HashSet<>();
-    events.forEach(
-        event -> event.functionCalls().forEach(call -> call.id().ifPresent(callIds::add)));
-    Map<String, Integer> lastEndIndex = new HashMap<>();
-    Map<String, Integer> lastErrorIndex = new HashMap<>();
-    for (int i = 0; i < events.size(); i++) {
-      Event event = events.get(i);
-      // A delegated task whose call is answered ended, such as after a handoff to a chat agent.
-      for (FunctionResponse response : event.functionResponses()) {
-        int index = i;
-        response
-            .id()
-            .filter(callIds::contains)
-            .ifPresent(id -> lastEndIndex.merge(id, index, Math::max));
-      }
-      if (event.isolationScope().isEmpty()) {
+  private static Optional<Event> waitingScopedRunEvent(List<Event> events) {
+    // A delegated task's scope is its call's ID, and its run is in the call's invocation.
+    Map<String, String> callInvocations = new HashMap<>();
+    Set<ScopedRun> finished = new HashSet<>();
+    Set<ScopedRun> endedWithResult = new HashSet<>();
+    for (Event event : events) {
+      if (event.actions().compaction().isPresent()) {
         continue;
       }
-      String scope = event.isolationScope().get();
-      Integer errorIndex = lastErrorIndex.get(scope);
-      if (LlmAgent.finishesTask(event)) {
-        lastEndIndex.put(scope, i);
-      } else if (LlmAgent.endsTaskWithError(event)) {
-        lastErrorIndex.put(scope, i);
-      } else if (errorIndex != null
-          && event.content().isPresent()
-          && !event.partial().orElse(false)
-          && Objects.equals(event.invocationId(), events.get(errorIndex).invocationId())) {
-        // The run went on after the error, as after a retry.
-        lastErrorIndex.remove(scope);
-      }
-    }
-    lastErrorIndex.forEach((scope, errorIndex) -> lastEndIndex.merge(scope, errorIndex, Math::max));
-    for (int i = events.size() - 1; i >= 0; i--) {
-      Event event = events.get(i);
-      Optional<String> scope =
-          event
-              .isolationScope()
-              .filter(s -> !s.isEmpty())
-              .filter(s -> isTaskScope(event, s, callIds));
+      // A delegated task whose call is answered ended, such as after a handoff to a chat agent.
+      event.functionResponses().stream()
+          .flatMap(response -> response.id().stream())
+          .filter(callInvocations::containsKey)
+          .forEach(id -> finished.add(new ScopedRun(id, callInvocations.get(id))));
+      event
+          .functionCalls()
+          .forEach(
+              call -> call.id().ifPresent(id -> callInvocations.put(id, event.invocationId())));
+      Optional<String> scope = event.isolationScope().filter(s -> !s.isEmpty());
       if (scope.isEmpty()) {
         continue;
       }
-      Integer endIndex = lastEndIndex.get(scope.get());
-      if (endIndex == null
-          || (i > endIndex
-              && !Objects.equals(event.invocationId(), events.get(endIndex).invocationId()))) {
-        return Optional.of(event);
+      ScopedRun run = new ScopedRun(scope.get(), event.invocationId());
+      if (LlmAgent.finishesTask(event)) {
+        finished.add(run);
+      } else if (endsRunWithResult(event)) {
+        endedWithResult.add(run);
+      } else if (continuesRun(event)) {
+        // The run went on after its result, as after a retry.
+        endedWithResult.remove(run);
+      }
+    }
+    // By invocation and node path, whether the node's latest event after the current one ends it.
+    Map<String, Map<String, Boolean>> nodesEnded = new HashMap<>();
+    Set<ScopedRun> notWaiting = new HashSet<>();
+    for (int i = events.size() - 1; i >= 0; i--) {
+      Event event = events.get(i);
+      // An event outside any invocation, such as one a caller stored, belongs to no run to join.
+      if (event.actions().compaction().isPresent() || isNullOrEmpty(event.invocationId())) {
+        continue;
+      }
+      String path = event.nodeInfo().map(NodeInfo::path).orElse("");
+      Map<String, Boolean> ended =
+          nodesEnded.computeIfAbsent(event.invocationId(), id -> new HashMap<>());
+      Optional<String> scope = event.isolationScope().filter(s -> !s.isEmpty());
+      // Only the run's own content, waits and results show whether it still waits.
+      if (scope.isPresent()
+          && !Objects.equals(event.author(), Role.USER)
+          && (continuesRun(event) || endsRunWithResult(event))) {
+        ScopedRun run = new ScopedRun(scope.get(), event.invocationId());
+        // Unlike Python, any run, a task's too, ends with a node above it, so a finished caller is
+        // not rejoined.
+        if (!finished.contains(run)
+            && !endedWithResult.contains(run)
+            && !notWaiting.contains(run)
+            && !endedAbove(path, ended)) {
+          if (isTaskScope(event, scope.get(), callInvocations.keySet()) || waitsOnUser(event)) {
+            return Optional.of(event);
+          }
+          notWaiting.add(run);
+        }
+      }
+      if (!path.isEmpty() && !ended.containsKey(path)) {
+        // A node's error leaves the runs under it open, since a retry or a resume runs it again.
+        if (endsRunWithResult(event) && !LlmAgent.endsTaskWithError(event)) {
+          ended.put(path, true);
+        } else if (continuesRun(event)) {
+          ended.put(path, false);
+        }
       }
     }
     return Optional.empty();
   }
+
+  /** A scoped run: the events of one isolation scope in one invocation. */
+  private record ScopedRun(String scope, @Nullable String invocationId) {}
 
   /**
    * Returns whether {@code scope} is that of a task run {@code event} belongs to: a task node's
@@ -1466,6 +1492,56 @@ public class Runner {
     }
     return callIds.contains(scope)
         && event.nodeInfo().flatMap(NodeInfo::runId).filter(scope::equals).isPresent();
+  }
+
+  /**
+   * Returns whether {@code event} leaves its run waiting on the user: a long-running call, or a
+   * reply from an agent node, which writes as itself where other nodes write as their workflow.
+   */
+  private static boolean waitsOnUser(Event event) {
+    if (event.longRunningToolIds().filter(ids -> !ids.isEmpty()).isPresent()) {
+      return true;
+    }
+    return event.content().isPresent()
+        && !event.partial().orElse(false)
+        && event.functionCalls().isEmpty()
+        && event.functionResponses().isEmpty()
+        && event.nodeInfo().flatMap(NodeInfo::name).filter(event.author()::equals).isPresent();
+  }
+
+  /** Returns whether a node above the one at {@code path} has ended, as {@code nodesEnded} says. */
+  private static boolean endedAbove(String path, Map<String, Boolean> nodesEnded) {
+    for (int slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
+      if (nodesEnded.getOrDefault(path.substring(0, slash), false)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether {@code event} shows its node still running: new content, a wait or an error.
+   */
+  private static boolean continuesRun(Event event) {
+    return (event.content().isPresent() && !event.partial().orElse(false))
+        || event.longRunningToolIds().filter(ids -> !ids.isEmpty()).isPresent()
+        || event.errorCode().isPresent();
+  }
+
+  /**
+   * Returns whether {@code event} ends its scoped run with a result, as in Python ADK: an output, a
+   * route, a message used as output, or an execution error, but not a wait on the user.
+   */
+  private static boolean endsRunWithResult(Event event) {
+    if (event.partial().orElse(false)
+        || event.longRunningToolIds().filter(ids -> !ids.isEmpty()).isPresent()) {
+      return false;
+    }
+    return event.output().isPresent()
+        || event.actions().route().isPresent()
+        || (event.content().isPresent()
+            && event.nodeInfo().map(NodeInfo::messageAsOutput).orElse(false))
+        || LlmAgent.endsTaskWithError(event);
   }
 
   /**
@@ -1942,8 +2018,7 @@ public class Runner {
 
   /**
    * Returns whether {@code agent}'s task in {@code invocationId} finished with a successful {@code
-   * finish_task} or failed with an execution error that no later content of its run follows, as in
-   * {@link #pausedTaskEvent}.
+   * finish_task} or failed with an execution error that no later content of its run follows.
    */
   private static boolean taskFinishedOrFailed(
       Session session, String invocationId, BaseAgent agent) {
