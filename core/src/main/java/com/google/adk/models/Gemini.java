@@ -303,6 +303,9 @@ public class Gemini extends BaseLlm {
     LlmRequest preparedRequest =
         GeminiUtil.prepareGenenerateContentRequest(
             llmRequest, !apiClient.vertexAI(), /* stripThoughts= */ false);
+    if (apiClient.vertexAI()) {
+      preparedRequest = GeminiUtil.withoutPartMetadata(preparedRequest);
+    }
     String effectiveModelName = preparedRequest.model().orElse(model());
     if (preparedRequest.cacheConfig().isEmpty()) {
       return sendRequest(effectiveModelName, preparedRequest, stream, /* cacheMetadata= */ null);
@@ -558,7 +561,9 @@ public class Gemini extends BaseLlm {
               .build();
     }
     return new GeminiLlmConnection(
-        effectiveModelName, connectLiveTransport(effectiveModelName, liveConnectConfig));
+        effectiveModelName,
+        connectLiveTransport(effectiveModelName, liveConnectConfig),
+        apiClient.vertexAI());
   }
 
   /**
@@ -570,6 +575,12 @@ public class Gemini extends BaseLlm {
   private LiveConnectConfig liveConnectConfigFor(LlmRequest llmRequest) {
     LiveConnectConfig liveConnectConfig = llmRequest.liveConnectConfig();
     LiveConnectConfig.Builder builder = liveConnectConfig.toBuilder();
+    if (apiClient.vertexAI()) {
+      liveConnectConfig
+          .systemInstruction()
+          .ifPresent(instruction ->
+              builder.systemInstruction(GeminiUtil.withoutPartMetadata(instruction)));
+    }
     if (requestApiVersion != null) {
       builder.httpOptions(
           withApiVersion(liveConnectConfig.httpOptions().orElse(null), requestApiVersion));

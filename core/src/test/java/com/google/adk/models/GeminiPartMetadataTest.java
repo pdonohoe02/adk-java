@@ -1,0 +1,182 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.adk.models;
+
+import static com.google.common.truth.Truth.assertThat;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.adk.agents.ContextCacheConfig;
+import com.google.adk.models.FakeGeminiApi.Kind;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.Content;
+import com.google.genai.types.GenerateContentConfig;
+import com.google.genai.types.Part;
+import java.time.Duration;
+import java.time.Instant;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+/** Tests that part metadata, which the GenAI SDK rejects for Vertex AI, is not sent there. */
+@RunWith(JUnit4.class)
+public final class GeminiPartMetadataTest {
+
+  private final FakeGeminiApi api = new FakeGeminiApi();
+
+  @Test
+  public void generateContent_vertexClient_sendsPartsWithoutPartMetadata() {
+    generate(new Gemini("gemini-test", api.vertexClient()), /* stream= */ false);
+
+    assertThat(api.bodies(Kind.GENERATE)).hasSize(1);
+    assertThat(api.bodies(Kind.GENERATE).get(0).at("/contents/0/parts/0/text").asText())
+        .isEqualTo("hello");
+    assertThat(
+            api.bodies(Kind.GENERATE).get(0).at("/contents/0/parts/0/partMetadata").isMissingNode())
+        .isTrue();
+  }
+
+  @Test
+  public void generateContentStream_vertexClient_sendsPartsWithoutPartMetadata() {
+    generate(new Gemini("gemini-test", api.vertexClient()), /* stream= */ true);
+
+    assertThat(api.bodies(Kind.GENERATE)).hasSize(1);
+    assertThat(
+            api.bodies(Kind.GENERATE).get(0).at("/contents/0/parts/0/partMetadata").isMissingNode())
+        .isTrue();
+  }
+
+  @Test
+  public void generateContent_geminiApiClient_keepsPartMetadata() {
+    generate(new Gemini("gemini-test", api.client()), /* stream= */ false);
+
+    assertThat(
+            api.bodies(Kind.GENERATE)
+                .get(0)
+                .at("/contents/0/parts/0/partMetadata/adk_type")
+                .asText())
+        .isEqualTo("function_call");
+  }
+
+  @Test
+  public void generateContent_vertexClient_sendsSystemInstructionWithoutPartMetadata() {
+    api.queueAnswers("ok");
+    LlmRequest request =
+        request().toBuilder()
+            .config(
+                GenerateContentConfig.builder()
+                    .systemInstruction(
+                        Content.fromParts(
+                            Part.fromText("be brief").toBuilder()
+                                .partMetadata(ImmutableMap.of("source", "a2a"))
+                                .build()))
+                    .build())
+            .build();
+
+    var unused =
+        new Gemini("gemini-test", api.vertexClient())
+            .generateContent(request, false)
+            .toList()
+            .blockingGet();
+
+    JsonNode body = api.bodies(Kind.GENERATE).get(0);
+    assertThat(body.at("/systemInstruction/parts/0/text").asText()).isEqualTo("be brief");
+    assertThat(body.at("/systemInstruction/parts/0/partMetadata").isMissingNode()).isTrue();
+  }
+
+  @Test
+  public void generateContent_vertexClientWithContextCache_createsCacheWithoutPartMetadata() {
+    Gemini gemini = new Gemini("gemini-test", api.vertexClient());
+    ContextCacheConfig cacheConfig =
+        new ContextCacheConfig(
+            /* cacheIntervals= */ 10, Duration.ofMinutes(30), /* minTokens= */ 0);
+    api.queueAnswers("ok", "ok");
+    // The first turn's metadata names an expired cache, so the second turn creates a new one.
+    CacheMetadata firstTurn =
+        gemini
+            .generateContent(
+                LlmRequest.builder()
+                    .model("gemini-test")
+                    .contents(ImmutableList.of(userContent("first")))
+                    .cacheConfig(cacheConfig)
+                    .cacheMetadata(
+                        CacheMetadata.builder()
+                            .fingerprint("unused")
+                            .contentsCount(1)
+                            .cacheName("cachedContents/old")
+                            .expireTime(Instant.EPOCH)
+                            .invocationsUsed(1)
+                            .createdAt(Instant.EPOCH)
+                            .build())
+                    .build(),
+                /* stream= */ false)
+            .blockingLast()
+            .cacheMetadata()
+            .get();
+    api.queueCacheNames("cachedContents/new");
+
+    var unused =
+        gemini
+            .generateContent(
+                LlmRequest.builder()
+                    .model("gemini-test")
+                    .contents(
+                        ImmutableList.of(
+                            userContent("first"), modelContent(), userContent("second")))
+                    .cacheConfig(cacheConfig)
+                    .cacheMetadata(firstTurn)
+                    .cacheableContentsTokenCount(5000)
+                    .build(),
+                /* stream= */ false)
+            .toList()
+            .blockingGet();
+
+    assertThat(api.bodies(Kind.CREATE_CACHE)).hasSize(1);
+    assertThat(api.bodies(Kind.CREATE_CACHE).get(0).at("/contents/0/parts/0/text").asText())
+        .isEqualTo("first");
+    assertThat(
+            api.bodies(Kind.CREATE_CACHE)
+                .get(0)
+                .at("/contents/0/parts/0/partMetadata")
+                .isMissingNode())
+        .isTrue();
+  }
+
+  private void generate(Gemini gemini, boolean stream) {
+    api.queueAnswers("ok");
+
+    assertThat(gemini.generateContent(request(), stream).toList().blockingGet()).isNotEmpty();
+  }
+
+  private static LlmRequest request() {
+    return LlmRequest.builder().contents(ImmutableList.of(userContent("hello"))).build();
+  }
+
+  private static Content userContent(String text) {
+    return Content.builder()
+        .role("user")
+        .parts(
+            Part.fromText(text).toBuilder()
+                .partMetadata(ImmutableMap.of("adk_type", "function_call"))
+                .build())
+        .build();
+  }
+
+  private static Content modelContent() {
+    return Content.builder().role("model").parts(Part.fromText("ok")).build();
+  }
+}

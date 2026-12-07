@@ -152,6 +152,46 @@ public final class GeminiUtil {
   }
 
   /**
+   * Returns the request without part metadata in its contents and system instruction, which the
+   * GenAI SDK rejects for Vertex AI before sending, failing the whole call. Parts converted from
+   * A2A, for example, carry it.
+   */
+  static LlmRequest withoutPartMetadata(LlmRequest llmRequest) {
+    LlmRequest.Builder builder =
+        llmRequest.toBuilder()
+            .contents(
+                llmRequest.contents().stream()
+                    .map(GeminiUtil::withoutPartMetadata)
+                    .collect(toImmutableList()));
+    llmRequest
+        .config()
+        .filter(config -> config.systemInstruction().isPresent())
+        .ifPresent(config ->
+            builder.config(
+                config.toBuilder()
+                    .systemInstruction(withoutPartMetadata(config.systemInstruction().get()))
+                    .build()));
+    return builder.build();
+  }
+
+  /**
+   * Returns {@code content} without part metadata; see {@link #withoutPartMetadata(LlmRequest)}.
+   */
+  static Content withoutPartMetadata(Content content) {
+    return content
+        .parts()
+        .filter(parts -> parts.stream().anyMatch(part -> part.partMetadata().isPresent()))
+        .map(parts ->
+            content.toBuilder()
+                .parts(
+                    parts.stream()
+                        .map(part -> part.toBuilder().clearPartMetadata().build())
+                        .collect(toImmutableList()))
+                .build())
+        .orElse(content);
+  }
+
+  /**
    * Removes client-side function call IDs from the request.
    *
    * <p>Client-side function call IDs are internal to the ADK and should not be sent to the model.
