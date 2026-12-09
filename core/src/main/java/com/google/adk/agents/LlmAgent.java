@@ -628,9 +628,9 @@ public class LlmAgent extends BaseAgent {
     }
 
     /**
-     * Sets how this agent converses when it runs as a workflow node. An agent without a mode runs
-     * as {@link AgentMode#CHAT} when another agent in its tree sets a mode or its tree's root is
-     * the app's root node, and otherwise as it does outside a workflow. A {@link AgentMode#TASK} or
+     * Sets how this agent converses when it runs as a workflow node. As in ADK Kotlin, an agent
+     * without a mode runs as {@link AgentMode#CHAT} when it has a parent or sub-agents or is the
+     * app's root node, and otherwise as {@link AgentMode#SINGLE_TURN}. A {@link AgentMode#TASK} or
      * {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its parent throws
      * {@link IllegalArgumentException} if its name contains '.'.
      */
@@ -973,8 +973,8 @@ public class LlmAgent extends BaseAgent {
    * StateSchemaException} if the node's state schema rejects its {@link #outputKey()} write; and a
    * {@link AgentMode#CHAT} agent runs the tasks it delegates and stays open ({@link
    * #waitForOutput}). The flow of a chat or task agent stops at a handoff, and the workflow runs
-   * the target as a node, or fails the run if the handoff is invalid. Any other agent runs as
-   * {@link BaseAgent#runNode} runs it.
+   * the target as a node, or fails the run if the handoff is invalid. An agent without a mode runs
+   * in the mode {@link #nodeMode} gives it.
    */
   @Experimental
   @Override
@@ -995,9 +995,6 @@ public class LlmAgent extends BaseAgent {
       // Its flow stops at a handoff, and the workflow runs the target as its own node.
       return runAsNode(
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
-    }
-    if (!hasMode(AgentMode.SINGLE_TURN)) {
-      return super.runNode(context, nodeInput);
     }
     InvocationContext invocationContext = context.invocationContext();
     InvocationContext singleTurnContext =
@@ -1751,7 +1748,7 @@ public class LlmAgent extends BaseAgent {
    * Returns {@code true} for a {@link AgentMode#CHAT} or {@link AgentMode#TASK} agent, whose node
    * stays open across turns until it produces an output. After it finishes a turn, a resume runs it
    * again only for an answer to its calls or a user reply meant for it or one of its tasks. An
-   * agent without a mode is a chat agent when another agent in its tree sets a mode.
+   * agent without a mode is a chat agent when it has a parent or sub-agents.
    */
   @Experimental
   @Override
@@ -2033,7 +2030,7 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns whether this agent runs as a {@link AgentMode#CHAT} workflow node, either set or
-   * because another agent in its tree sets a mode.
+   * because, without a mode, it has a parent or sub-agents.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
@@ -2043,25 +2040,33 @@ public class LlmAgent extends BaseAgent {
   }
 
   /**
-   * Returns this agent's mode, or else {@link AgentMode#CHAT} when another agent in its tree sets a
-   * mode, or else null, so the agent runs as it does outside a workflow.
+   * Returns this agent's mode, or else {@link AgentMode#CHAT} with a parent or sub-agents and
+   * {@link AgentMode#SINGLE_TURN} otherwise.
    */
-  private @Nullable AgentMode defaultMode() {
-    if (mode.isPresent()) {
-      return mode.get();
-    }
-    return setsMode(rootAgent()) ? AgentMode.CHAT : null;
+  private AgentMode defaultMode() {
+    return mode.orElse(
+        parentAgent() != null || !subAgents().isEmpty() ? AgentMode.CHAT : AgentMode.SINGLE_TURN);
   }
 
-  /** Returns the mode this agent runs in as a node in {@code context}, as {@link #runNode} says. */
-  private @Nullable AgentMode nodeMode(InvocationContext context) {
-    AgentMode defaultMode = defaultMode();
-    return defaultMode == null && runsTreeAsNodes(this, context) ? AgentMode.CHAT : defaultMode;
+  /**
+   * Returns the mode this agent runs in as a workflow node in {@code context}: its own, {@link
+   * AgentMode#CHAT} as the app's root node, or else its default ({@link Builder#mode}).
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public AgentMode nodeMode(@Nullable InvocationContext context) {
+    if (mode.isEmpty()
+        && context != null
+        && context.rootAgentNode().filter(this::equals).isPresent()) {
+      return AgentMode.CHAT;
+    }
+    return defaultMode();
   }
 
   /**
    * Returns whether the agents in {@code agent}'s tree run as workflow nodes in {@code context}:
-   * one in the tree sets a mode, or the tree's root is the app's root node.
+   * one in the tree sets a mode, the tree's root is a chat agent, or it is the app's root node.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
@@ -2069,6 +2074,7 @@ public class LlmAgent extends BaseAgent {
   public static boolean runsTreeAsNodes(BaseAgent agent, @Nullable InvocationContext context) {
     BaseAgent root = agent.rootAgent();
     return setsMode(root)
+        || (root instanceof LlmAgent rootLlmAgent && rootLlmAgent.defaultMode() == AgentMode.CHAT)
         || (context != null && context.rootAgentNode().filter(root::equals).isPresent());
   }
 

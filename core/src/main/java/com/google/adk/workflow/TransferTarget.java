@@ -80,23 +80,23 @@ record TransferTarget(BaseAgent agent, @Nullable Context parent) {
 
   /**
    * Returns whether {@code node} is an agent whose transfers the workflow follows by running each
-   * target as a node: one in an agent tree with modes, other than a single-turn agent, which runs
-   * its target itself as in Python ADK. A tree whose root is the app's root node in {@code context}
-   * counts too. Outside such a tree an agent runs its target itself, so existing apps keep their
-   * behavior, unlike Python ADK, which treats such agents as chat agents.
+   * target as a node: an {@link LlmAgent} node other than a single-turn one, which runs its target
+   * itself as in Python ADK, or another agent in a tree with modes or rooted at the app's root node
+   * in {@code context}.
    */
   static boolean handsOff(Node node, @Nullable InvocationContext context) {
-    return node instanceof BaseAgent agent
-        && !runsTargetInline(agent)
-        && LlmAgent.runsTreeAsNodes(agent, context);
+    if (node instanceof LlmAgent agent) {
+      return !runsTargetInline(agent, context);
+    }
+    return node instanceof BaseAgent agent && LlmAgent.runsTreeAsNodes(agent, context);
   }
 
   /**
-   * Returns whether {@code agent} is a single-turn agent, which runs its transfer target itself.
+   * Returns whether {@code agent} runs as a single-turn node in {@code context}, which runs its
+   * transfer target itself.
    */
-  static boolean runsTargetInline(BaseAgent agent) {
-    return agent instanceof LlmAgent llmAgent
-        && llmAgent.mode().filter(SINGLE_TURN::equals).isPresent();
+  static boolean runsTargetInline(BaseAgent agent, @Nullable InvocationContext context) {
+    return agent instanceof LlmAgent llmAgent && llmAgent.nodeMode(context) == SINGLE_TURN;
   }
 
   /** Returns where {@code run}, a run of {@code node}, hands off to, or empty if it does not. */

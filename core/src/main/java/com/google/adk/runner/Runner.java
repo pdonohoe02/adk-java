@@ -446,6 +446,16 @@ public class Runner {
           !rootLlmAgent.hasMode(AgentMode.SINGLE_TURN),
           "LlmAgent as root agent must have mode='chat' or 'task', but got mode='single_turn'.");
       NodeValidation.validateAgentNames(rootLlmAgent);
+    } else if (node == null || node instanceof BaseAgent) {
+      // An agent root keeps the classic flow, so, as in ADK Kotlin, no agent in its tree has a
+      // mode.
+      List<String> agentsWithMode = new ArrayList<>();
+      addAgentsWithMode(node instanceof BaseAgent nodeAgent ? nodeAgent : agent, agentsWithMode);
+      checkArgument(
+          agentsWithMode.isEmpty(),
+          "Agents %s set a mode, which needs the root LlmAgent passed as a node, such as with"
+              + " App.builder().rootNode(...).",
+          agentsWithMode);
     }
     this.appName = appName;
     this.artifactService = artifactService;
@@ -1010,6 +1020,19 @@ public class Runner {
       return agent.runAsync(context).concatMapSingle(processEvent::apply);
     }
     return NodeRunner.runRoot(root, context, processEvent);
+  }
+
+  /** Adds the names of the agents in {@code agent}'s tree that set a mode to {@code names}. */
+  private static void addAgentsWithMode(BaseAgent agent, List<String> names) {
+    // Reads mode() and subAgents(), so a mock agent, whose fields are null, is safe.
+    if (agent instanceof LlmAgent llmAgent
+        && llmAgent.mode() != null
+        && llmAgent.mode().isPresent()) {
+      names.add(agent.name());
+    }
+    if (agent.subAgents() != null) {
+      agent.subAgents().forEach(subAgent -> addAgentsWithMode(subAgent, names));
+    }
   }
 
   /**

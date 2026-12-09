@@ -173,7 +173,7 @@ final class ResumeScan {
     boolean rerunOnResume = node.rerunOnResume() || handsOff;
     // A single-turn agent ran its target itself, so it runs again to resume into that target.
     String transfer =
-        node instanceof BaseAgent agent && TransferTarget.runsTargetInline(agent)
+        node instanceof BaseAgent agent && TransferTarget.runsTargetInline(agent, context)
             ? null
             : recovered.transferToAgent;
     String branch = recovered.branch;

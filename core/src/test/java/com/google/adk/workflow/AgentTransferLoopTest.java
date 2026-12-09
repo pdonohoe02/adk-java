@@ -53,9 +53,11 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.agents.SequentialAgent;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.testing.ResumabilityTestUtils;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils.EchoTool;
@@ -653,7 +655,44 @@ public final class AgentTransferLoopTest {
   }
 
   @Test
-  public void agentInATreeWithoutModes_stillRunsTheAgentItTransfersToInItsOwnNode() {
+  public void answerToAStepOfASequenceAModelessAgentHandedOffTo_runsTheRestOfTheSequence() {
+    LlmAgent step1 =
+        LlmAgent.builder()
+            .name("step1")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "call-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Step 1 done.")))
+            .tools(ResumabilityTestUtils.pendingFunctionTool())
+            .build();
+    LlmAgent step2 =
+        LlmAgent.builder()
+            .name("step2")
+            .model(TestLlm.create(createTextLlmResponse("Step 2 done.")))
+            .build();
+    SequentialAgent seq = SequentialAgent.builder().name("seq").subAgents(step1, step2).build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create(transferTo("seq")))
+            .subAgents(seq)
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, coordinator)), /* resumable= */ true);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(
+            WorkflowResumeTesting.answer(
+                "call-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The coordinator is a chat agent without a mode, so its tree runs as nodes, as with CHAT set.
+    assertThat(contentOf("step2", second).stringifyContent()).contains("Step 2 done.");
+  }
+
+  @Test
+  public void agentWithoutAModeWithSubAgents_runsItsTransferTargetAsANode() {
     LlmAgent child = LlmAgent.builder().name("child").model(says("from child")).build();
     LlmAgent coordinator =
         LlmAgent.builder()
@@ -665,7 +704,8 @@ public final class AgentTransferLoopTest {
     ImmutableList<Event> events =
         new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
 
-    assertThat(pathOf(contentOf("child", events))).isEqualTo("wf@1/coordinator@1");
+    // As in ADK Kotlin, a chat agent's flow stops at a handoff, and the target runs as a node.
+    assertThat(pathOf(contentOf("child", events))).isEqualTo("wf@1/coordinator@1/child@1");
   }
 
   @Test
